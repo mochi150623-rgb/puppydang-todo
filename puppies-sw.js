@@ -3,7 +3,8 @@
    - 캐시를 쓰지 않는 패스스루(network-first). Supabase 실시간·로그인 요청은 건드리지 않아요.
    - 인터넷이 끊겼을 때만 아주 가벼운 안내 화면을 보여 줍니다.
    - 잠금화면 알림(Web Push): 다른 직원이 활동을 기록하면 서버(send-push)가 이 워커로 알림을 보내요.
-   - 알림 옵션 v2 (2026-11-29): 알림마다 고유 tag · vibrate · silent:false */
+   - 알림 옵션 v2 (2026-11-29): 알림마다 고유 tag · vibrate · silent:false
+   - 상태표시줄 배지 (2026-11-29): 투명 배경 흰 발바닥 puppies-badge-96.png (하얀 네모 ⬜ 해결) */
 self.addEventListener('install', function(){ self.skipWaiting(); });
 
 self.addEventListener('activate', function(e){
@@ -41,7 +42,7 @@ self.addEventListener('fetch', function(e){
 
 /* ================= 🔔 잠금화면 알림 (Web Push) ================= */
 var PUSH_ICON = '/puppydang-todo/puppies-icon-192.png';
-var PUSH_BADGE = '/puppydang-todo/puppies-icon-192.png';
+var PUSH_BADGE = '/puppydang-todo/puppies-badge-96.png';
 var PUSH_URL = '/puppydang-todo/puppies.html';
 
 /* 서버(send-push)가 { title, body, url } JSON 을 보내면 잠금화면에 알림을 띄워요.
