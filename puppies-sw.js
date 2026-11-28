@@ -2,7 +2,8 @@
    - puppies.html 범위(scope)만 담당해요. 퍼피댕 할일(sw.js)과 겹치지 않습니다.
    - 캐시를 쓰지 않는 패스스루(network-first). Supabase 실시간·로그인 요청은 건드리지 않아요.
    - 인터넷이 끊겼을 때만 아주 가벼운 안내 화면을 보여 줍니다.
-   - 잠금화면 알림(Web Push): 다른 직원이 활동을 기록하면 서버(send-push)가 이 워커로 알림을 보내요. */
+   - 잠금화면 알림(Web Push): 다른 직원이 활동을 기록하면 서버(send-push)가 이 워커로 알림을 보내요.
+   - 알림 옵션 v2 (2026-11-29): 알림마다 고유 tag · vibrate · silent:false */
 self.addEventListener('install', function(){ self.skipWaiting(); });
 
 self.addEventListener('activate', function(e){
@@ -44,7 +45,8 @@ var PUSH_BADGE = '/puppydang-todo/puppies-icon-192.png';
 var PUSH_URL = '/puppydang-todo/puppies.html';
 
 /* 서버(send-push)가 { title, body, url } JSON 을 보내면 잠금화면에 알림을 띄워요.
-   같은 tag 로 묶어서 새 활동이 오면 이전 알림을 최신 내용으로 바꿉니다. */
+   알림마다 고유 tag 를 써서 매번 새 알림으로 울리게 합니다(이전 알림을 조용히 갈아치우지 않아요).
+   vibrate·silent:false 로 소리와 진동이 같이 나도록 명시합니다. */
 self.addEventListener('push', function(event){
   var data = {};
   try {
@@ -63,8 +65,12 @@ self.addEventListener('push', function(event){
       icon: PUSH_ICON,
       badge: PUSH_BADGE,
       data: { url: url },
-      tag: 'puppydang-activity',
-      renotify: true
+      tag: 'pd-' + Date.now(),
+      vibrate: [250, 100, 250],
+      silent: false,
+      renotify: true,
+      requireInteraction: false,
+      timestamp: Date.now()
     })
   );
 });
