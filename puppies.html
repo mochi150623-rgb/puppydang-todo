@@ -1286,7 +1286,7 @@
   <header>
     <div class="topline">
       <div class="brand"><img class="blogo" src="puppies-icon.png" alt="퍼피댕 로고" width="30" height="30">
-        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.1</span></span></div>
+        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.2</span></span></div>
       <div class="topact">
         <button class="wpill" data-act="openWorker" aria-label="작업자 선택">👤 <b id="workerName">—</b><span class="chev">▾</span></button>
         <button class="gbtn adminonly" data-act="openSettings" aria-label="설정">⚙️</button>
@@ -1489,6 +1489,7 @@
   var GAMIFY_ID = '__gamify__';        // 🎮 직원 케어 게임(포인트 · 랭킹) 공유 행 — 아이 기록이 아니에요
   var CLEAN_ID = '__cleaning__';       // 🧹 청소 인증 공유 행 (사진 포함 · 7일 뒤 자동 삭제)
   var SOLDLOG_ID = '__soldlog__';      // 🏡 분양완료 캘린더용 기록(색인) — 보관함 기록이 지워져도 분양일·담당자는 남겨요
+  var DELETED_ID = '__deleted__';      // V3.2 — 지운 아이 id 목록(무덤표). 다른 폰에서 좀비처럼 되살아나지 않게 30일 보관
   var CLEAN_MAX = 80;                  // 청소 인증 안전상한(최근 7일 치만 남아요)
   var CLEAN_KINDS = ['매장 바닥','분양장','유리','화장실','소독'];
   var CLEAN_TTL = 7 * 24 * 60 * 60 * 1000;   // 일주일(7일)이 지난 청소 기록은 사진과 함께 자동 삭제
@@ -2023,7 +2024,7 @@
   function blankState(){
     return { v:2, worker:DEFAULT_STAFF[0], staff:DEFAULT_STAFF.slice(), hintDismissed:false, autoStaffPurged:true,
       puppies: [], activity: [], schedules: [], schedDel: [], gamify: { users:{}, seeded:false },
-      cleaning: { items: [], del: [] }, soldLog: [],
+      cleaning: { items: [], del: [] }, soldLog: [], deletedIds: {},
       seeded:false, createdAt:new Date().toISOString() };
   }
 
@@ -2086,6 +2087,7 @@
       gamify: normGamify(data.gamify),
       cleaning: normCleaning(data.cleaning),
       soldLog: normSoldLog(data.soldLog),
+      deletedIds: normDeletedIds(data.deletedIds),
       seeded: !!data.seeded,
       createdAt: data.createdAt || new Date().toISOString()
     };
@@ -2559,21 +2561,65 @@
     setSync('error', msg);
   }
 
+  /* ================= V3.2 — 가벼운 목록 먼저 · 바뀐 행만 12개씩 =================
+     예전엔 164개 행의 base64 사진을 한 번에 읽어 Supabase 가 57014(statement timeout)로
+     동기화를 통째로 실패시키곤 했아요. 이제 id·updated_at 만 먼저 읽고, 바뀐 행만 나눠 읽습니다. */
+  var remoteUpdatedAt = {};   // id -> 공유 목록에서 마지막으로 확인한 updated_at
+  var ROW_CHUNK = 12;
+
+  function fetchRowsChunked(ids){
+    var out = [], i = 0;
+    function step(){
+      if(i >= ids.length) return Promise.resolve(out);
+      var chunk = ids.slice(i, i + ROW_CHUNK);
+      i += ROW_CHUNK;
+      return sync.client.from('puppies').select('id,data,updated_at').in('id', chunk).then(function(res){
+        if(res && res.error) throw res.error;
+        ((res && res.data) || []).forEach(function(r){ if(r && r.id) out.push(r); });
+        return step();
+      });
+    }
+    return Promise.resolve().then(step);
+  }
+
   function pullRemote(initial){
     if(!sync.client) return;
     if(sync.busy) return;
     sync.busy = true;
-    sync.client.from('puppies').select('id,data,updated_at').limit(1000).then(function(res){
-      sync.busy = false;
-      if(res && res.error){ handleSyncError(res.error); return; }
-      applyRows((res && res.data) || []);
-      sync.lastAt = new Date();
-      setSync('live');
-      if(initial) subscribeRealtime();
-    }, function(err){
-      sync.busy = false;
-      handleSyncError(err || {message:'network'});
-    });
+    sync.client.from('puppies').select('id,updated_at').limit(1000).then(function(res){
+      if(res && res.error) throw res.error;
+      var light = (res && res.data) || [];
+      var ids = [], lightAt = {}, current = {};
+      light.forEach(function(r){
+        if(!r || !r.id) return;
+        current[r.id] = 1;
+        lightAt[r.id] = r.updated_at;
+        if(remoteUpdatedAt[r.id] !== r.updated_at) ids.push(r.id);   // 새로 생겼거나 바뀐 행만
+      });
+      return fetchRowsChunked(ids).then(function(full){
+        var byId = {};
+        full.forEach(function(r){ if(r && r.id) byId[r.id] = r; });
+        /* 경량 목록에 없는 id = 다른 폰에서 지운 행이라 삭제 감지를 위해 applyRows 에 넘겨요 */
+        var changed = ids.length > 0, maybeGone = false;
+        for(var k = 0; k < state.puppies.length; k++){ if(!current[state.puppies[k].id]){ maybeGone = true; break; } }
+        if(changed || maybeGone){
+          var rows = [];
+          light.forEach(function(l){
+            if(!l || !l.id) return;
+            if(byId[l.id]){ rows.push(byId[l.id]); return; }
+            var lp = get(l.id);
+            if(lp) rows.push({ id:l.id, data:lp, updated_at:l.updated_at });   // 안 바뀐 행은 이 기기 것을 그대로 유지
+          });
+          applyRows(rows);
+        }
+        full.forEach(function(r){ remoteUpdatedAt[r.id] = r.updated_at; });
+        Object.keys(lightAt).forEach(function(id){ remoteUpdatedAt[id] = lightAt[id]; });
+        Object.keys(remoteUpdatedAt).forEach(function(id){ if(!current[id]) delete remoteUpdatedAt[id]; });
+        sync.lastAt = new Date();
+        setSync('live');
+        if(initial) subscribeRealtime();
+      });
+    }).then(function(){ sync.busy = false; }, function(err){ sync.busy = false; handleSyncError(err || {message:'network'}); });
   }
 
   function subscribeRealtime(){
@@ -2589,6 +2635,36 @@
           }
         });
     } catch(e){ setSync('error', e); }
+  }
+
+  /* ================= V3.2 — 화면으로 돌아왔을 때 다시 맞추기 =================
+     폰이 잠깐 꺼지거나 와이파이가 끊기면 Realtime(WebSocket)은 조용히 죽는데,
+     예전에는 앱으로 돌아와도 서버를 다시 읽지 않아 ‘작업 활동’이 그 시점에서 멈춰 보였어요.
+     → 돌아온 순간·연결 복구 순간·작업 활동을 열 때 서버를 한 번 더 읽고, 죽은 채널은 다시 붙입니다. */
+  var PULL_GAP_MS = 5000;        // 평소: 마지막으로 서버를 읽은 지 5초가 지났으면 다시 읽어요
+  var PULL_FORCE_MS = 2000;      // 작업 활동을 열 때처럼 바로 최신이 필요할 때
+
+  function hasSyncSession(){
+    return !!(sessionToken || (auth && auth.user));
+  }
+  function reviveRealtime(){
+    if(!sync.client || !hasSyncSession()) return false;
+    var st = sync.channel ? String(sync.channel.state || '') : '';
+    var dead = !sync.channel || st === 'closed' || st === 'errored' || st === 'timed_out' || st === 'error';
+    if(!dead) return false;
+    if(sync.channel){ try { sync.client.removeChannel(sync.channel); } catch(e){} sync.channel = null; }
+    subscribeRealtime();
+    return true;
+  }
+  function pullFreshIfNeeded(force){
+    if(!sync.client || !hasSyncSession()) return;
+    var revived = false;
+    try { revived = reviveRealtime(); } catch(e){}
+    if(sync.busy) return;
+    var gap = force ? PULL_FORCE_MS : PULL_GAP_MS;
+    var last = sync.lastAt ? new Date(sync.lastAt).getTime() : 0;
+    if(!revived && last && (Date.now() - last) < gap) return;   // 방금 읽었으면 그대로 둬요
+    pullRemote(false);
   }
 
   function applyStaff(data){
@@ -2615,7 +2691,7 @@
   }
 
   function applyRows(rows){
-    var remote = [];
+    var remote = [], remoteTomb = [];
     (rows || []).forEach(function(r){
       if(!r || !r.id) return;
       if(r.id === META_ID){ applyStaff(r.data); return; }
@@ -2624,9 +2700,18 @@
       if(r.id === GAMIFY_ID){ applyGamify(r.data, true); return; }   // 🎮 게임 점수 행은 아이 기록이 아니에요
       if(r.id === CLEAN_ID){ applyCleaning(r.data, true); return; }   // 🧹 청소 인증 행
       if(r.id === SOLDLOG_ID){ applySoldLog(r.data, true); return; }  // 🏡 분양완료 캘린더 색인 행
+      if(r.id === DELETED_ID){ applyDeleted(r.data); return; }        // 🪦 V3.2 — 무덤표 행
       if(r.id === PUSH_ID) return;               // 알림 구독 목록 행은 아이 기록이 아니에요
-      try { remote.push(norm(r.data || {})); } catch(e){}
+      try {
+        var rp0 = norm(r.data || {});
+        if(state.deletedIds && state.deletedIds[rp0.id]){ remoteTomb.push(rp0.id); return; }   // V3.2 — 지운 아이는 되살리지 않아요
+        remote.push(rp0);
+      } catch(e){}
     });
+    /* 다른 폰이 되살렸거나 삭제가 미처 안 된 행은 공유 목록에서도 한 번 정리해요 */
+    if(remoteTomb.length && isLive()){
+      remoteTomb.forEach(function(id){ try { deleteRow(id); } catch(e){} });
+    }
     var remoteIds = {}, snap = {}, merged = [], pushAfter = [];
     remote.forEach(function(rp){
       remoteIds[rp.id] = 1;
@@ -2641,6 +2726,7 @@
     });
     var keep = [], rescue = 0;
     state.puppies.forEach(function(p){
+      if(state.deletedIds && state.deletedIds[p.id]){ return; }   // 🪦 V3.2 — 무덤표가 있는 아이는 화면에서도 빼요
       if(remoteIds[p.id]) return;                     // 공유 목록에 있는 행은 위에서 이미 합쳤어요
       /* 이 기기에서 새로 생겨 아직 서버에 없는 행(분양완료 adopted_ 기록 포함)은
          localOnly에 가두지 않고 바로 서버로 올려요 — 예전엔 여기서 갇혀 영영 안 올라갔어요. */
@@ -2679,14 +2765,12 @@
     if(payload.eventType === 'DELETE'){
       var oldId = payload.old && payload.old.id;
       if(!oldId || oldId === META_ID || oldId === ACTIVITY_ID || oldId === SCHED_ID || oldId === GAMIFY_ID ||
-        oldId === CLEAN_ID || oldId === SOLDLOG_ID || oldId === PUSH_ID) return;
+        oldId === CLEAN_ID || oldId === SOLDLOG_ID || oldId === PUSH_ID || oldId === DELETED_ID) return;
       var gone = get(oldId);
-      if(!gone) return;
-      state.puppies = state.puppies.filter(function(x){ return x.id !== oldId; });
-      delete pushed[oldId]; delete localOnly[oldId];
-      saveLocal(); renderAll();
+      markDeleted(oldId);              // 🪦 V3.2 — 다른 폰에서 지운 아이가 이 폰에서 되살아나지 않게 무덤표를 남겨요
+      saveLocal(); pushDeleted(); renderAll();
       if(ui.sheet === 'detail' && ui.detailId === oldId) closeSheet();
-      toast('다른 기기에서 ‘' + gone.name + '’ 노트를 지웠어요');
+      if(gone) toast('다른 기기에서 ‘' + gone.name + '’ 노트를 지웠어요');
       return;
     }
     var row = payload.new;
@@ -2697,8 +2781,10 @@
     if(row.id === GAMIFY_ID){ applyGamify(row.data, true); return; }
     if(row.id === CLEAN_ID){ applyCleaning(row.data, true); return; }
     if(row.id === SOLDLOG_ID){ applySoldLog(row.data, true); return; }
+    if(row.id === DELETED_ID){ applyDeleted(row.data); return; }   // 🪦 V3.2 — 무덤표 행
     if(row.id === PUSH_ID) return;               // 알림 구독 목록 행은 아이 기록이 아니에요
     var incoming = norm(row.data || {});
+    if(state.deletedIds && state.deletedIds[incoming.id]) return;   // 🪦 지운 아이는 다시 받지 않아요
     var cur = get(incoming.id);
     var s = JSON.stringify(incoming);
     if(cur && JSON.stringify(cur) === s){ pushed[incoming.id] = s; delete localOnly[incoming.id]; return; }
@@ -2745,6 +2831,7 @@
     });
     state.puppies.forEach(function(p){
       if(localOnly[p.id]) return;
+      if(state.deletedIds && state.deletedIds[p.id]) return;   // 🪦 V3.2 — 지운 아이는 절대 다시 올리지 않아요
       var s = JSON.stringify(p);
       if(pushed[p.id] === s) return;
       pushed[p.id] = s;
@@ -2972,7 +3059,11 @@
     out = sortActivityDesc(activityFresh(out)).slice(0, ACTIVITY_MAX);
     var before = JSON.stringify(state.activity || []);
     state.activity = out;
-    if(before !== JSON.stringify(out)){ saveLocal(); renderFeed(!!fromRemote); }
+    if(before !== JSON.stringify(out)){
+      saveLocal(); renderFeed(!!fromRemote);
+      /* V3.2 — ‘작업 활동’ 모달이 열려 있으면 목록도 그 자리에서 바로 다시 그려요 */
+      try { if(ui.sheet === 'feed' && $('#sheetWrap') && !$('#sheetWrap').hidden) setSheet(feedSheetHTML(), true); } catch(e){}
+    }
     if(fromRemote){
       var remoteIds = {};
       data.items.forEach(function(raw){ if(raw && raw.id) remoteIds[raw.id] = 1; });
@@ -2981,6 +3072,87 @@
     }
     try { renderGameBits(); } catch(e){}   // 다른 직원 기록으로도 오늘 미션이 올라가요
   }
+  /* ================= V3.2 — 지운 아이 ‘무덤표’(__deleted__) =================
+     pushed/localOnly 는 메모리에만 있어요. 앱을 다시 켜면 pushed={} 라서,
+     이 기기(IndexedDB)에 남아 있는 ‘다른 폰에서 지운 아이’를 새로 만든 기록으로 착각해
+     서버에 다시 올려 버렸어요(좀비 부활). 지운 id를 공유 목록에 30일 남겨 막습니다. */
+  var DELETED_TTL = 30 * 86400000;   // 30일
+  function normDeletedIds(obj){
+    var out = {};
+    if(!obj || typeof obj !== 'object') return out;
+    /* loadState() 는 이 파일 위에서 먼저 실행되므로 DELETED_TTL 이 아직 없으면 기본값을 씁니다 */
+    var cutoff = Date.now() - (DELETED_TTL || 30 * 86400000);
+    Object.keys(obj).forEach(function(id){
+      if(!id) return;
+      var t = new Date(obj[id]).getTime();
+      if(!(t > 0)) t = Date.now();
+      if(t >= cutoff) out[id] = new Date(t).toISOString();   // 30일 지난 무덤표는 자동 정리
+    });
+    return out;
+  }
+  /* 이 기기에서 아이를 지울 때: 무덤표를 남기고 화면·메모리·서버에서 함께 빼요 */
+  function markDeleted(id){
+    if(!id) return;
+    state.deletedIds = state.deletedIds || {};
+    state.deletedIds[id] = new Date().toISOString();
+    delete pushed[id]; delete localOnly[id];
+    state.puppies = state.puppies.filter(function(p){ return p.id !== id; });
+    state.deletedIds = normDeletedIds(state.deletedIds);
+  }
+  /* 무덤표 올리기 — 서버의 기존 무덤표를 먼저 읽어 합쳐요.
+     그냥 덮어쓰면, 아직 서버 기록을 못 받은 다른 폰이 먼저 삭제했을 때
+     기존 삭제 기록(예: 22건)이 통째로 지워집니다. */
+  function pushDeleted(){
+    if(!isLive()) return;
+    var local = normDeletedIds(state.deletedIds || {});
+    function put(remoteIds){
+      var merged = {};
+      Object.keys(remoteIds || {}).forEach(function(id){ merged[id] = remoteIds[id]; });
+      Object.keys(local).forEach(function(id){
+        var t = new Date(local[id]).getTime() || 0;
+        if(!merged[id] || t > (new Date(merged[id]).getTime() || 0)) merged[id] = local[id];
+      });
+      state.deletedIds = normDeletedIds(merged);
+      /* 합친 결과로 이 기기 화면도 맞춰요(다른 폰이 지운 아이가 있으면 바로 빼기) */
+      var gone = [], keep = [];
+      state.puppies.forEach(function(p){ (state.deletedIds[p.id] ? gone : keep).push(p); });
+      if(gone.length){
+        state.puppies = keep;
+        gone.forEach(function(p){ delete pushed[p.id]; delete localOnly[p.id]; });
+        saveLocal(); renderAll();
+      }
+      sync.client.from('puppies').upsert({ id: DELETED_ID, data: { ids: state.deletedIds }, updated_at: new Date().toISOString() }).then(function(res){
+        if(res && res.error) handleSyncError(res.error);
+        else saveLocal();
+      }, function(err){ handleSyncError(err); });
+    }
+    sync.client.from('puppies').select('data').eq('id', DELETED_ID).then(function(res){
+      if(res && res.error){ put({}); return; }   // 못 읽으면 이 기기 것만 올려요(다음에 받을 때 합쳐집니다)
+      var row = ((res && res.data) || [])[0];
+      put((row && row.data && row.data.ids) || {});
+    }, function(){ put({}); });
+  }
+  /* 공유 목록의 무덤표를 이 기기에 합치고, 해당 아이를 화면에서 즉시 빼요 */
+  function applyDeleted(data){
+    if(!data || typeof data.ids !== 'object' || !data.ids) return;
+    var before = JSON.stringify(state.deletedIds || {});
+    var merged = {};
+    Object.keys(state.deletedIds || {}).forEach(function(id){ merged[id] = state.deletedIds[id]; });
+    Object.keys(data.ids || {}).forEach(function(id){
+      var t = data.ids[id];
+      if(!merged[id] || (new Date(t).getTime() || 0) > (new Date(merged[id]).getTime() || 0)) merged[id] = t;
+    });
+    state.deletedIds = normDeletedIds(merged);
+    var gone = [], keep = [];
+    state.puppies.forEach(function(p){ (state.deletedIds[p.id] ? gone : keep).push(p); });
+    if(gone.length){
+      state.puppies = keep;
+      gone.forEach(function(p){ delete pushed[p.id]; delete localOnly[p.id]; });
+      if(ui.detailId && state.deletedIds[ui.detailId]){ ui.detailId = null; if(!$('#sheetWrap').hidden) closeSheet(); }
+    }
+    if(before !== JSON.stringify(state.deletedIds) || gone.length){ saveLocal(); renderAll(); }
+  }
+
   function feedShow(it, animate){
     var vp = $('#feedText');
     if(!vp || !it) return;
@@ -3099,6 +3271,7 @@
     ui.sheet = 'feed';
     setSheet(feedSheetHTML());
     openSheet();
+    try { pullFreshIfNeeded(true); } catch(e){}   // V3.2 — 열자마자 공유 목록의 최신 활동을 다시 읽어요
   }
 
   /* ================= 🎮 케어 게임 (포인트 · 랭킹 · 미션) =================
@@ -7607,8 +7780,10 @@
     var p = get(id || ui.detailId);
     if(!p || !p.isArchive) return;
     if(!window.confirm('‘' + p.name + '’ 분양완료 기록을 지울까요?\n되돌릴 수 없어요.')) return;
-    state.puppies = state.puppies.filter(function(x){ return x.id !== p.id; });
+    markDeleted(p.id);     // 🪦 V3.2 — 무덤표 (다른 폰에서 되살아나지 않게)
+    deleteRow(p.id);
     save();
+    pushDeleted();
     soldLogDrop(p.id);   // 분양완료 캘린더에서도 같이 빠지게
     logActivity({ id:'', branch:p.branch, cage:p.cage, name:p.name }, '분양완료 기록', '지웠습니다');
     ui.detailId = null;
@@ -8081,7 +8256,7 @@
         '<div class="settingrow"><div><b>전체 비우기</b><span>모든 노트를 지워요 · 되돌릴 수 없어요</span></div>' +
           '<button class="btn sm danger" data-act="wipeAll">비우기</button></div>' +
       '</section>' +
-      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.1 · 디데이펫 관리 노트</div>' +
+      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.2 · 디데이펫 관리 노트</div>' +
       '</div>';
   }
 
@@ -8128,6 +8303,7 @@
       if(!ok) return;
       state.puppies = list.map(norm);
       localOnly = {};
+      state.deletedIds = {};   // 🪦 V3.2 — 백업으로 되살린 아이가 무덤표에 막히지 않게 비워요
       if(Array.isArray(data.activity)) state.activity = activityFresh(data.activity.map(normActivity)).slice(0, ACTIVITY_MAX);
       if(Array.isArray(data.staff)){
         state.staff = cleanStaff(data.staff);
@@ -8181,8 +8357,10 @@
     var p = get(id);
     if(!p) return;
     if(!window.confirm('“' + p.name + '” 노트를 삭제할까요?\n목욕·접종·투약 기록과 사진도 함께 지워지고, 되돌릴 수 없어요.')) return;
-    state.puppies = state.puppies.filter(function(x){ return x.id !== id; });
+    markDeleted(id);       // 🪦 V3.2 — 무덤표를 남겨 다른 폰에서 되살아나지 않게
+    deleteRow(id);         // 공유 목록에서도 바로 삭제
     save();
+    pushDeleted();
     logActivity(p, '노트', '삭제했습니다');
     ui.detailId = null;
     closeSheet();
@@ -8362,8 +8540,9 @@
     });
     if(purged){
       state.puppies = state.puppies.filter(function(x){ return !gone[x.id]; });
-      /* 보관함 행은 공유 목록(Supabase)에서도 바로 지웁니다 */
-      Object.keys(gone).forEach(function(id){ delete pushed[id]; delete localOnly[id]; deleteRow(id); });
+      /* 보관함 행은 공유 목록(Supabase)에서도 바로 지웁니다 — 무덤표도 함께 남겨요 */
+      Object.keys(gone).forEach(function(id){ markDeleted(id); deleteRow(id); });
+      pushDeleted();
     }
     if(cleared || purged){
       var tot = cleared + purged;
@@ -9553,14 +9732,25 @@
   }
   syncInstallUI();
   refreshPushState();   // 이 기기의 알림 구독 상태 확인
-  document.addEventListener('visibilitychange', function(){ if(document.hidden) return; refreshPushState(); verifyAccount(); try { sweepAdopted(true); } catch(e){} });
+  document.addEventListener('visibilitychange', function(){
+    if(document.hidden) return;
+    refreshPushState(); verifyAccount(); try { sweepAdopted(true); } catch(e){}
+    try { pullFreshIfNeeded(false); } catch(e){}   // V3.2 — 앱으로 돌아오면 서버를 다시 읽고 죽은 채널을 되살려요
+  });
+  /* V3.2 — 창이 다시 앞으로 나오면(다른 앱 갔다 오기)도 같은 방식으로 맞춰요 */
+  window.addEventListener('focus', function(){ try { pullFreshIfNeeded(false); } catch(e){} });
+  /* V3.2 — 화면이 보이는 동안 25초마다 한 번씩 서버를 확인해 WebSocket 누락을 막아요 */
+  setInterval(function(){ if(document.hidden) return; try { pullFreshIfNeeded(false); } catch(e){} }, 25000);
 
   initStore(function(){
     try { gamifySeed(); } catch(e){}   // 처음 켤 때 지난 활동 기록으로 게임 점수 채우기
     bootAuth();
     setTimeout(function(){ try { sweepAdopted(true); } catch(e){} }, 0);   // 앱을 열 때 바로 정리
   });
-  window.addEventListener('online', function(){ if(auth.user && sync.mode !== 'live') pullRemote(!sync.channel); });
+  window.addEventListener('online', function(){
+    if(auth.user && sync.mode !== 'live'){ pullRemote(!sync.channel); return; }
+    try { pullFreshIfNeeded(false); } catch(e){}   // V3.2 — 연결이 돌아오면 서버를 다시 읽어요
+  });
   if(window.__errors.length){
     // 개발 중 조용한 확인용
     console.warn('init errors', window.__errors);
@@ -9582,6 +9772,9 @@
       CLEAN_TTL: CLEAN_TTL, soldLog: function(){ return state.soldLog; }, soldLogSync: soldLogSync,
       applySoldLog: applySoldLog, renderSoldCalendar: renderSoldCalendar, soldMap: soldMap,
       get localOnly(){ return localOnly; }, get pushed(){ return pushed; },
+      pullFresh: pullFreshIfNeeded, reviveRealtime: reviveRealtime, tick: function(){ return sync.lastAt; },
+      get deletedIds(){ return state.deletedIds; }, markDeleted: markDeleted, applyDeleted: applyDeleted,
+      get remoteUpdatedAt(){ return remoteUpdatedAt; }, fetchRowsChunked: fetchRowsChunked,
       adoptOut: adoptOut, adoptInfo: adoptInfo, adoptFresh: adoptFresh, soldInfoHTML: soldInfoHTML, openSoldInfo: openSoldInfo,
       sumIsEmptySlot: sumIsEmptySlot };
   }
