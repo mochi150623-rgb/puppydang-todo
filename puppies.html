@@ -3864,7 +3864,7 @@
     if(!data) return;
     var g = gState();
     var incoming = (data.users && typeof data.users === 'object') ? data.users : {};
-    var changed = false;
+    var changed = false, restoreRemote = false;
     Object.keys(incoming).forEach(function(n){
       var name = String(n || '').trim().slice(0, 12);
       if(!name) return;
@@ -3874,6 +3874,7 @@
       /* V3.3 이전 앱이 올린 기록에는 달별·날짜별 횟수가 없어요 — 이 기기에 있는 횟수는 지키고 합칩니다 */
       if(Object.keys(inc.monthlyCounts).length === 0 && Object.keys(cur.monthlyCounts || {}).length){
         inc.monthlyCounts = cur.monthlyCounts;
+        restoreRemote = true;      // 서버 기록이 덮어써졌으니 이 기기 것이 다시 올라가게 해요
       }
       if(Object.keys(inc.dailyCounts).length === 0 && Object.keys(cur.dailyCounts || {}).length){
         inc.dailyCounts = cur.dailyCounts;
@@ -3888,6 +3889,7 @@
     /* 지난 기록은 이미 저장된 달을 덮어쓰지 않고, 비어 있는 달만 받아요 (11월 기록 보호) */
     var arcIn = normGameArchive(data.archive);
     var arc = gameArchiveOf();
+    Object.keys(arc).forEach(function(ym){ if(!arcIn[ym]) restoreRemote = true; });
     Object.keys(arcIn).forEach(function(ym){
       if(!arc[ym]){ arc[ym] = arcIn[ym]; changed = true; return; }
       var haveCounts = (arc[ym].ranks || []).some(function(r){ return !countsEmpty(r.counts); });
@@ -3895,6 +3897,7 @@
       if(!haveCounts && gotCounts){ arc[ym] = arcIn[ym]; changed = true; }
     });
     if(changed){ try { saveLocal(); } catch(e){} }
+    if(restoreRemote){ gamifyDirty = true; pushGamify(); }
     if(fromRemote){ try { gameArchiveEnsure(); } catch(e){} renderGameBits(); }
   }
 
