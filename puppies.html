@@ -1311,7 +1311,7 @@
   <header>
     <div class="topline">
       <div class="brand"><img class="blogo" src="puppies-icon.png" alt="퍼피댕 로고" width="30" height="30">
-        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.3</span></span></div>
+        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.4</span></span></div>
       <div class="topact">
         <button class="wpill" data-act="openWorker" aria-label="작업자 선택">👤 <b id="workerName">—</b><span class="chev">▾</span></button>
         <button class="gbtn adminonly" data-act="openSettings" aria-label="설정">⚙️</button>
@@ -2730,6 +2730,7 @@
       try {
         var rp0 = norm(r.data || {});
         if(state.deletedIds && state.deletedIds[rp0.id]){ remoteTomb.push(rp0.id); return; }   // V3.2 — 지운 아이는 되살리지 않아요
+        if(isGhostCard(rp0)) return;        // V3.4 — 유령 카드는 화면에도, 다시 올릴 목록에도 넣지 않아요
         remote.push(rp0);
       } catch(e){}
     });
@@ -2752,6 +2753,7 @@
     var keep = [], rescue = 0;
     state.puppies.forEach(function(p){
       if(state.deletedIds && state.deletedIds[p.id]){ return; }   // 🪦 V3.2 — 무덤표가 있는 아이는 화면에서도 빼요
+      if(isGhostCard(p)) return;                      // V3.4 — 이 기기에 남은 유령 카드는 버려요(서버로 다시 올리지 않아요)
       if(remoteIds[p.id]) return;                     // 공유 목록에 있는 행은 위에서 이미 합쳤어요
       /* 이 기기에서 새로 생겨 아직 서버에 없는 행(분양완료 adopted_ 기록 포함)은
          localOnly에 가두지 않고 바로 서버로 올려요 — 예전엔 여기서 갇혀 영영 안 올라갔어요. */
@@ -2811,6 +2813,7 @@
     if(row.id === PUSH_ID) return;               // 알림 구독 목록 행은 아이 기록이 아니에요
     var incoming = norm(row.data || {});
     if(state.deletedIds && state.deletedIds[incoming.id]) return;   // 🪦 지운 아이는 다시 받지 않아요
+    if(isGhostCard(incoming)) return;                              // V3.4 — 유령 카드는 화면에 받지 않아요
     var cur = get(incoming.id);
     var s = JSON.stringify(incoming);
     if(cur && JSON.stringify(cur) === s){ pushed[incoming.id] = s; delete localOnly[incoming.id]; return; }
@@ -2858,6 +2861,7 @@
     state.puppies.forEach(function(p){
       if(localOnly[p.id]) return;
       if(state.deletedIds && state.deletedIds[p.id]) return;   // 🪦 V3.2 — 지운 아이는 절대 다시 올리지 않아요
+      if(isGhostCard(p)) return;                              // V3.4 — 유령 카드는 서버로 올리지 않아요
       var s = JSON.stringify(p);
       if(pushed[p.id] === s) return;
       pushed[p.id] = s;
@@ -2867,7 +2871,7 @@
 
   function uploadLocalOnly(){
     if(!isLive()){ toast('공유 연결이 아직 준비되지 않았어요'); return; }
-    var list = state.puppies.slice();
+    var list = state.puppies.filter(function(p){ return !isGhostCard(p); });   // V3.4 — 유령 카드는 올리지 않아요
     if(!list.length) return;
     var rows = list.map(function(p){ return { id:p.id, data:p, updated_at:new Date().toISOString() }; });
     sync.client.from('puppies').upsert(rows).then(function(res){
@@ -6393,10 +6397,38 @@
      이름을 ‘미정’으로 둔 채 품종·모색·사진을 채운 아이는 실제 보유 아이로 세요. */
   function sumIsEmptySlot(p){
     if(!p) return false;
+    /* V3.4 — 장 번호가 없는 카드는 어떤 장에도 자리가 없어요. 빈장으로 세지 않습니다. */
+    if(!String(p.cage == null ? '' : p.cage).trim()) return false;
     var nm = String(p.name == null ? '' : p.name).trim();
     if(nm !== '' && nm !== '미정') return false;
     if(String(p.breed == null ? '' : p.breed).trim()) return false;   // 품종이 있으면 실제 아이
     if(p.photoProfile) return false;                                  // 사진이 있어도 실제 아이
+    return true;
+  }
+
+  /* ================= V3.4 — 유령 카드 차단 =================
+     장 번호도 없고 이름(미정 포함)·품종·사진·케어 기록도 없는 껍데기 카드예요.
+     이런 카드가 공유 목록에 섞이면 빈장이 32개처럼 부풀고, 구버전 폰이 이걸 다시 올려
+     24건이 되살아났어요. 화면에도 세지 않고, 이 기기·서버 어디로도 다시 올리지 않습니다.
+     실제 아이(품종·사진·기록이 하나라도 있는 카드)와 장 번호가 있는 빈 장은 절대 건드리지 않아요. */
+  function isGhostCard(p){
+    if(!p || p.isArchive) return false;
+    if(String(p.cage == null ? '' : p.cage).trim()) return false;      // 장 번호가 있으면 빈 장이든 실제 아이든 그대로 둬요
+    var nm = String(p.name == null ? '' : p.name).trim();
+    if(nm && nm !== '미정') return false;                              // 이름이 있으면 실제 아이
+    if(String(p.breed == null ? '' : p.breed).trim()) return false;    // 품종이 있으면 실제 아이
+    if(p.photoProfile || p.photoStore) return false;                   // 사진이 있어도 실제 아이
+    if(String(p.color == null ? '' : p.color).trim()) return false;
+    if(String(p.regNo == null ? '' : p.regNo).trim()) return false;
+    if(String(p.adopter == null ? '' : p.adopter).trim()) return false;
+    if(p.birthDate) return false;
+    if(String(p.memo == null ? '' : p.memo).trim()) return false;
+    if(p.baths && p.baths.length) return false;
+    if(p.bathPhotos && p.bathPhotos.length) return false;
+    if(p.healthPhotos && p.healthPhotos.length) return false;
+    if(p.medLogs && p.medLogs.length) return false;
+    if(p.vaccines && p.vaccines.length) return false;
+    if(p.healthFlags && p.healthFlags.length) return false;
     return true;
   }
 
@@ -6553,7 +6585,7 @@
         (d.reserved ? '<div class="sumres">🟡 예약중 <b>' + d.reserved + '마리</b></div>' : '') +
         '<div class="sumchat"><div class="scl">💬 카톡에 이렇게 붙어요</div>' +
           '<pre id="sumPrev">' + esc(summaryText(d.scope)) + '</pre></div>' +
-        '<p class="sumhint">분양완료 보관함은 빼고 셉니다 · 빈장은 이름이 비었거나 ‘미정’이고 품종·사진도 없는 장이에요 · 이름을 미정으로 둬도 품종이나 사진이 있으면 실제 아이로 세요 · 예약중도 총 마리에 들어가요.</p>' +
+        '<p class="sumhint">분양완료 보관함은 빼고 셉니다 · 빈장은 이름이 비었거나 ‘미정’이고 품종·사진도 없는 장이에요 · 이름을 미정으로 둬도 품종이나 사진이 있으면 실제 아이로 세요 · 장 번호가 없는 카드는 어떤 장에도 자리가 없어서 빈장으로 세지 않아요 · 예약중도 총 마리에 들어가요.</p>' +
       '</div>' +
       '<div class="sumfoot"><button type="button" class="btn primary" data-act="sumCopy">📋 카톡 복붙하기</button></div>';
   }
@@ -8531,7 +8563,7 @@
         '<div class="settingrow"><div><b>전체 비우기</b><span>모든 노트를 지워요 · 되돌릴 수 없어요</span></div>' +
           '<button class="btn sm danger" data-act="wipeAll">비우기</button></div>' +
       '</section>' +
-      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.3 · 디데이펫 관리 노트</div>' +
+      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.4 · 디데이펫 관리 노트</div>' +
       '</div>';
   }
 
@@ -8576,7 +8608,7 @@
       if(!list){ toast('백업 파일 형식이 아니에요.'); return; }
       var ok = window.confirm('백업 파일로 바꿀까요?\n현재 ' + state.puppies.length + '마리 → 불러온 ' + list.length + '마리\n(지금 데이터는 사라집니다' + (isLive() ? ', 직원 폰의 공유 목록도 바뀝니다' : '') + ')');
       if(!ok) return;
-      state.puppies = list.map(norm);
+      state.puppies = list.map(norm).filter(function(p){ return !isGhostCard(p); });   // V3.4 — 유령 카드는 복원하지 않아요
       localOnly = {};
       state.deletedIds = {};   // 🪦 V3.2 — 백업으로 되살린 아이가 무덤표에 막히지 않게 비워요
       if(Array.isArray(data.activity)) state.activity = activityFresh(data.activity.map(normActivity)).slice(0, ACTIVITY_MAX);
@@ -10055,7 +10087,7 @@
       get deletedIds(){ return state.deletedIds; }, markDeleted: markDeleted, applyDeleted: applyDeleted,
       get remoteUpdatedAt(){ return remoteUpdatedAt; }, fetchRowsChunked: fetchRowsChunked,
       adoptOut: adoptOut, adoptInfo: adoptInfo, adoptFresh: adoptFresh, soldInfoHTML: soldInfoHTML, openSoldInfo: openSoldInfo,
-      sumIsEmptySlot: sumIsEmptySlot };
+      sumIsEmptySlot: sumIsEmptySlot, isGhostCard: isGhostCard };
   }
 })();
 </script>
