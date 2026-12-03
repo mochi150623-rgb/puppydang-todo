@@ -1311,7 +1311,7 @@
   <header>
     <div class="topline">
       <div class="brand"><img class="blogo" src="puppies-icon.png" alt="퍼피댕 로고" width="30" height="30">
-        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.6</span></span></div>
+        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.7</span></span></div>
       <div class="topact">
         <button class="wpill" data-act="openWorker" aria-label="작업자 선택">👤 <b id="workerName">—</b><span class="chev">▾</span></button>
         <button class="gbtn adminonly" data-act="openSettings" aria-label="설정">⚙️</button>
@@ -3529,7 +3529,7 @@
      public.puppies 의 __gamify__ 행 하나에 직원별 누적·월간·일간 점수를 모아 둡니다.
      직원 폰끼리 같은 점수를 보고, 같은 이름은 더 새 기록이 이깁니다. */
   var GAMIFY_COOL_MS = 60 * 1000;   // 같은 작업자가 같은 아이에게 같은 기록을 연타해도 60초에 한 번만
-  var GAME_OWNER = '김혜진';        // 대표님은 기본 랭킹에서 빼요 (아래 체크로 볼 수는 있어요)
+  var GAME_OWNER = '김혜진';        // V3.7 — 대표님도 랭킹에 기본으로 늘 포함해요 (아래 체크로 잠깐 뺄 수는 있어요)
   /* V3.5 — 12월 보상은 스타벅스 5만원 쿠폰 (지난 기록 카드는 그대로) */
   var GAME_REWARD = '이번 달 1등 보상 · 스타벅스 5만원 쿠폰';
   /* V3.1 — 알 → 전설의 수호견 10단계 (점수 구간을 촘촘히 나눠 1,000점 너머까지 자라요) */
@@ -3835,7 +3835,9 @@
     { key:'note',   ico:'📝', name:'기록왕', need:20 },
     { key:'streak', ico:'🔥', name:'연속 출석', need:3 }
   ];
-  var game = { tab:'mission', period:'month', owner:false };
+  /* V3.7 — 사장님 요청: '☑️ 대표님 포함'을 기본으로 늘 켜 둬요.
+     예전에는 새로 열 때마다 false 로 시작해 체크가 풀려 있었어요. */
+  var game = { tab:'mission', period:'month', owner:true };
   var gamifyCool = {};
   var gamifyPushT = null;
   var gamifyDirty = false;
@@ -8786,7 +8788,7 @@
         '<div class="settingrow"><div><b>전체 비우기</b><span>모든 노트를 지워요 · 되돌릴 수 없어요</span></div>' +
           '<button class="btn sm danger" data-act="wipeAll">비우기</button></div>' +
       '</section>' +
-      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.6 · 디데이펫 관리 노트</div>' +
+      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.7 · 디데이펫 관리 노트</div>' +
       '</div>';
   }
 
