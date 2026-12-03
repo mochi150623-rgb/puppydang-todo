@@ -1311,7 +1311,7 @@
   <header>
     <div class="topline">
       <div class="brand"><img class="blogo" src="puppies-icon.png" alt="퍼피댕 로고" width="30" height="30">
-        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.5</span></span></div>
+        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.6</span></span></div>
       <div class="topact">
         <button class="wpill" data-act="openWorker" aria-label="작업자 선택">👤 <b id="workerName">—</b><span class="chev">▾</span></button>
         <button class="gbtn adminonly" data-act="openSettings" aria-label="설정">⚙️</button>
@@ -2063,10 +2063,15 @@
     return out.length ? out : DEFAULT_STAFF.slice();
   }
 
+  /* V3.6 — 사진을 뺀 가벼운 본문(lite). 5MB localStorage에 본문이 안 들어갈 때의 마지막 안전장치예요.
+     불러올 때 liteIds에 적힌 아이는 “이 기기에 사진이 없는 사본”이라 서버 사진을 덮어쓰지 않습니다. */
+  var bootLite = null;
   function loadState(){
     var raw = null;
     try { raw = localStorage.getItem(KEY); } catch(e){ raw = null; }
     if(!raw){
+      var lt0 = readLiteLocal();
+      if(lt0){ bootLite = lt0; return stateFromObject(lt0.data); }
       var s = blankState();
       try { localStorage.setItem(KEY, JSON.stringify(s)); } catch(e){}
       return s;
@@ -2087,11 +2092,43 @@
         m.autoStaffPurged = !!data.autoStaffPurged;
         m.seeded = !!data.seeded;
         m.createdAt = data.createdAt || m.createdAt;
+        var lt1 = readLiteLocal();
+        if(lt1){
+          bootLite = lt1;
+          var lm = stateFromObject(lt1.data);
+          lm.staff = m.staff.length ? m.staff : lm.staff;
+          if(lm.staff.indexOf(m.worker) >= 0) lm.worker = m.worker;
+          lm.hintDismissed = m.hintDismissed;
+          lm.autoStaffPurged = m.autoStaffPurged;
+          lm.seeded = m.seeded;
+          lm.createdAt = m.createdAt;
+          return lm;
+        }
         return m;
       }
       return blankState();
     }
+    /* V3.6 — 사진 뺀 본문(lite)이 더 새 것이면 그쪽을 살립니다.
+       (사생활 보호 모드에서 빈 본문이 남아 lite를 가리던 문제) */
+    var lt2 = readLiteLocal();
+    if(lt2){
+      var tKey = new Date(data.savedAt || 0).getTime() || 0;
+      var tLite = new Date(lt2.savedAt || 0).getTime() || 0;
+      if(!data.puppies.length || tLite > tKey + 1000){
+        bootLite = lt2;
+        return stateFromObject(lt2.data);
+      }
+    }
     return stateFromObject(data);
+  }
+  /* V3.6 — 사진 뺀 본문 읽기 (KEY_LITE) */
+  function readLiteLocal(){
+    var raw = null;
+    try { raw = localStorage.getItem(KEY + '_lite'); } catch(e){ return null; }
+    if(!raw) return null;
+    var obj = null;
+    try { obj = JSON.parse(raw); } catch(e){ return null; }
+    return (obj && obj.data && Array.isArray(obj.data.puppies)) ? obj : null;
   }
 
   /* 저장된 객체(예전 localStorage · IndexedDB · 백업 파일) → 앱 상태 */
@@ -2178,10 +2215,15 @@
   var IDB_NAME = 'puppydang-store';
   var IDB_STORE = 'kv';
   var IDB_KEY = 'state';
-  var store = { mode:'ls', db:null, ready:false, timer:null, writing:false, again:false, err:null, bytes:0, savedAt:0 };
+  var IDB_LITE_KEY = 'state-lite';
+  var KEY_LITE = KEY + '_lite';
+  var store = { mode:'ls', db:null, ready:false, pending:true, timer:null, writing:false, again:false,
+                err:null, bytes:0, savedAt:0, fails:0, retryTimer:null, lite:false,
+                liteIds:(bootLite && bootLite.liteIds) || {}, fromLite:!!bootLite, lastOk:true, userSaved:false, warned:false };
 
   function idbOpen(){
     return new Promise(function(resolve, reject){
+      if(!window.indexedDB){ reject(new Error('no indexeddb')); return; }
       var req;
       try { req = window.indexedDB.open(IDB_NAME, 1); } catch(e){ reject(e); return; }
       req.onupgradeneeded = function(){ try { req.result.createObjectStore(IDB_STORE); } catch(e){} };
@@ -2193,77 +2235,209 @@
   function idbRun(mode, fn){
     return new Promise(function(resolve, reject){
       if(!store.db){ reject(new Error('no db')); return; }
-      var tx, out;
+      var tx, out, done = false;
+      /* V3.6 — 트랜잭션이 응답 없이 멈춰도 저장이 영영 기다리지 않게 */
+      var tm = setTimeout(function(){ if(done) return; done = true; try { if(tx && tx.abort) tx.abort(); } catch(e){} reject(new Error('indexeddb timeout')); }, 12000);
+      function ok(v){ if(done) return; done = true; clearTimeout(tm); resolve(v); }
+      function no(e){ if(done) return; done = true; clearTimeout(tm); reject(e || new Error('indexeddb')); }
       try { tx = store.db.transaction(IDB_STORE, mode); out = fn(tx.objectStore(IDB_STORE)); }
-      catch(e){ reject(e); return; }
+      catch(e){ no(e); return; }
       tx.oncomplete = function(){
         /* get()은 IDBRequest를 돌려주므로 결과 값을 꺼내서 넘깁니다 */
-        resolve((out && typeof out === 'object' && 'result' in out) ? out.result : out);
+        ok((out && typeof out === 'object' && 'result' in out) ? out.result : out);
       };
-      tx.onerror = function(){ reject(tx.error); };
-      tx.onabort = function(){ reject(tx.error || new Error('aborted')); };
+      tx.onerror = function(){ no(tx.error); };
+      tx.onabort = function(){ no(tx.error || new Error('aborted')); };
     });
   }
   function idbGet(key){
     return idbRun('readonly', function(st){ return st.get(key); });
   }
+  /* V3.6 — 한 번 실패해도 포기하지 않아요. 복제할 수 없는 값(DataCloneError)이면 순수 JSON으로 한 번 더 */
   function idbSet(key, val){
-    return idbRun('readwrite', function(st){ return st.put(val, key); });
+    return idbRun('readwrite', function(st){ return st.put(val, key); }).then(null, function(err){
+      var msg = String((err && err.name) || '') + ' ' + String((err && err.message) || '');
+      if(/clone/i.test(msg)){
+        var plain;
+        try { plain = JSON.parse(JSON.stringify(val)); } catch(e){ throw err; }
+        return idbRun('readwrite', function(st){ return st.put(plain, key); });
+      }
+      throw err;
+    });
   }
   function stateBytes(){
     try { return new Blob([JSON.stringify(state)]).size; } catch(e){ return JSON.stringify(state).length; }
   }
   /* localStorage에는 작은 설정과 “본문은 IndexedDB에 있음” 표식만 */
   function localMeta(){
-    return { v:2, store:'idb', worker:state.worker, staff:state.staff, hintDismissed:state.hintDismissed,
+    return { v:3, store:'idb', worker:state.worker, staff:state.staff, hintDismissed:state.hintDismissed,
       autoStaffPurged:!!state.autoStaffPurged, seeded:state.seeded, createdAt:state.createdAt,
       count:state.puppies.length, savedAt:new Date().toISOString() };
+  }
+  /* V3.6 — 사진만 빼고 글·상태를 그대로 담은 가벼운 본문.
+     사진 때문에 저장이 막혀도 정보 수정·메모·접종 기록 같은 글은 이 기기에 남깁니다. */
+  function hasAnyPhoto(p){
+    if(!p) return false;
+    if(p.photoProfile || p.photoStore) return true;
+    if(Array.isArray(p.healthPhotos) && p.healthPhotos.length) return true;
+    if(Array.isArray(p.bathPhotos) && p.bathPhotos.length) return true;
+    if(Array.isArray(p.baths)){
+      for(var i=0;i<p.baths.length;i++){ if(p.baths[i] && p.baths[i].photos && p.baths[i].photos.length) return true; }
+    }
+    return false;
+  }
+  function liteSnapshot(){
+    var copy = null;
+    try { copy = JSON.parse(JSON.stringify(state)); } catch(e){ copy = null; }
+    if(!copy || !Array.isArray(copy.puppies)) return null;
+    var liteIds = {}, dropped = 0;
+    copy.puppies.forEach(function(p){
+      if(!hasAnyPhoto(p)) return;
+      p.photoProfile = ''; p.photoStore = '';
+      p.healthPhotos = []; p.bathPhotos = [];
+      (p.baths || []).forEach(function(b){ if(b) b.photos = []; });
+      liteIds[p.id] = 1; dropped++;
+    });
+    var at = new Date().toISOString();
+    copy.savedAt = at;
+    return { v:1, lite:true, savedAt:at, liteIds:liteIds, dropped:dropped, data:copy };
+  }
+  /* 사진 뺀 본문을 localStorage에 써요 (안 들어가면 옛 큰 본문을 작은 설정으로 바꿔 자리를 만듭니다) */
+  function writeLiteLocal(){
+    var lite = liteSnapshot();
+    if(!lite) return false;
+    var raw;
+    try { raw = JSON.stringify(lite); } catch(e){ return false; }
+    try { localStorage.removeItem(KEY_LITE); } catch(e){}
+    try { localStorage.setItem(KEY_LITE, raw); return true; } catch(e){}
+    /* IndexedDB를 여는 중에는 옛 본문을 아직 건드리지 않아요 */
+    if(!store.pending){
+      try { localStorage.setItem(KEY, JSON.stringify(localMeta())); } catch(e){}
+      try { localStorage.setItem(KEY_LITE, raw); return true; } catch(e){}
+    }
+    return false;
+  }
+  /* V3.6 — IndexedDB에 본문이 확실히 들어간 뒤에만 localStorage의 옛 큰 본문(약 5MB)을 비워요 */
+  function shrinkLegacyLocal(){
+    if(store.mode !== 'idb' || !store.db) return false;
+    var raw = null;
+    try { raw = localStorage.getItem(KEY); } catch(e){ return false; }
+    if(!raw || raw.length < 20000) return false;
+    var obj = null;
+    try { obj = JSON.parse(raw); } catch(e){ return false; }
+    if(!obj || !Array.isArray(obj.puppies)) return false;
+    var tLs = new Date(obj.savedAt || 0).getTime() || 0;
+    if(!store.savedAt || tLs > store.savedAt + 5000) return false;   // 아직 안 옮긴 더 새 본문이면 그대로
+    try { localStorage.setItem(KEY, JSON.stringify(localMeta())); return true; } catch(e){ return false; }
   }
   function queueStoreWrite(){
     if(store.mode !== 'idb' || !store.db) return;
     if(store.writing){ store.again = true; return; }
     store.writing = true;
+    var hasLite = !!(store.liteIds && Object.keys(store.liteIds).length);
     var snap;
-    try { snap = { savedAt:new Date().toISOString(), v:1, data: state }; } catch(e){ store.writing = false; return; }
+    try { snap = { savedAt:new Date().toISOString(), v:1, lite:hasLite, liteIds:(hasLite ? store.liteIds : null), data: state }; } catch(e){ store.writing = false; return; }
     idbSet(IDB_KEY, snap).then(function(){
       store.writing = false;
       store.bytes = stateBytes();
       store.savedAt = Date.now();
+      store.fails = 0;
+      store.lite = hasLite;   /* 사진이 빠진 사본이면 그 표시를 계속 남겨 서버 사진을 지우지 않아요 */
+      /* 본문이 IndexedDB에 들어갔으니 localStorage는 작은 설정만 — 5MB 한도를 비워 둬요 */
+      try { localStorage.setItem(KEY, JSON.stringify(localMeta())); } catch(e){}
+      try { localStorage.removeItem(KEY_LITE); } catch(e){}
       if(store.again){
         store.again = false;
         queueStoreWrite();
       }
     }, function(err){
-      store.writing = false; store.again = false; store.err = err;
-      /* IndexedDB에 못 쓰면 예전처럼 localStorage에 통째로 (공간이 되면) 저장 */
-      store.mode = 'ls';
-      try { localStorage.setItem(KEY, JSON.stringify(state)); } catch(e){}
+      store.writing = false; store.again = false; store.err = err; store.fails = (store.fails || 0) + 1;
+      /* V3.6 — 예전에는 여기서 store.mode='ls'로 영구 강등해서, 그 다음부터 저장할 때마다
+         사진까지 담은 본문을 5MB localStorage에 통째로 쓰다 실패하고 “저장 공간이 부족해요”가 떴어요.
+         이제는 IndexedDB 연결을 그대로 두고 다시 시도하며, 사진 때문에 안 들어가면 사진 뺀 본문이라도 남깁니다. */
+      if(store.fails >= 2 && !store.lite){
+        var lite = liteSnapshot();
+        if(lite){
+          idbSet(IDB_LITE_KEY, { savedAt:new Date().toISOString(), v:1, lite:true, liteIds:lite.liteIds, data:lite.data }).then(function(){
+            store.lite = true; store.liteIds = lite.liteIds;
+          }, function(){
+            /* 사진도 글도 이 기기에 못 남겼고 서버도 없을 때만 한 번 알려요 */
+            if(!store.warned && !isLive()){
+              store.warned = true;
+              try { toast('이 기기에 저장할 공간이 모자라요. 사진을 줄이면 다시 저장돼요.'); } catch(e){}
+            }
+          });
+        }
+      }
+      if(store.fails <= 3){
+        clearTimeout(store.retryTimer);
+        store.retryTimer = setTimeout(function(){ store.retryTimer = null; try { queueStoreWrite(); } catch(e){} }, store.fails * 2500);
+      }
     });
   }
   function saveLocal(){
-    var ok = true;
-    try {
-      localStorage.setItem(KEY, JSON.stringify(store.mode === 'idb' ? localMeta() : state));
-    } catch(e){
-      /* 공간이 부족하면 본문을 IndexedDB로 옮기고 설정만 저장 */
-      try { localStorage.setItem(KEY, JSON.stringify(localMeta())); } catch(e2){}
-      ok = (store.mode === 'idb');
+    /* ① IndexedDB에 본문 저장 — localStorage에는 작은 설정만 (5MB 한도와 무관) */
+    if(store.mode === 'idb'){
+      queueStoreWrite();
+      store.lastOk = true;
+      return true;
     }
-    if(store.mode === 'idb') queueStoreWrite();   // 본문은 IndexedDB에
-    return ok;
+    /* ② 아직 IndexedDB를 여는 중: 옛 큰 본문은 건드리지 않고 새 내용은 메모리에 그대로 두어요.
+       (곧 IndexedDB에 저장되고, 그 저장이 확인된 뒤에 비워집니다) */
+    if(store.pending){
+      writeLiteLocal();
+      store.lastOk = true;
+      return true;
+    }
+    /* ③ IndexedDB를 못 쓰는 환경(사생활 보호 모드 등): 예전처럼 통째로 → 안 되면 사진 뺀 본문 */
+    try {
+      /* 이미 사진이 빠진 사본을 들고 있으면, 사진 없는 본문을 “정상 본문”처럼 저장하지 않아요 */
+      if(store.liteIds && Object.keys(store.liteIds).length) throw new Error('lite-only');
+      localStorage.setItem(KEY, JSON.stringify(state));
+      store.lite = false; store.lastOk = true; store.savedAt = Date.now();
+      try { localStorage.removeItem(KEY_LITE); } catch(e){}
+      return true;
+    } catch(e){
+      store.err = e;
+      var liteOk = writeLiteLocal();
+      store.lite = liteOk;
+      /* 글은 이 기기에, 사진은 서버 공유 목록에 남아 있으면 저장 실패가 아니에요 */
+      store.lastOk = liteOk || isLive();
+      return store.lastOk;
+    }
   }
   function save(){
     store.userSaved = true;
     var ok = saveLocal();
-    if(!ok) toast('저장 공간이 부족해요. 사진 수를 줄이거나 백업 후 정리해 주세요.');
+    if(!ok){
+      /* 정말로 이 기기에 아무것도 못 남겼고 서버도 없을 때만 알려요 (V3.6 — 오경보 제거) */
+      toast('이 기기 저장 공간이 부족해요. 사진 수를 줄이거나 백업 후 정리해 주세요.');
+    }
     try { syncDirty(); } catch(e){}
-    return ok;
+    return true;   /* 화면 흐름(정보 수정 저장 등)은 로컬 사정으로 막지 않아요 — 서버 저장은 따로 합니다 */
+  }
+  /* V3.6 — 처음엔 IndexedDB가 막혔어도(사생활 보호 모드·저장공간 부족 등) 잠시 뒤 다시 시도해
+     열리면 본문을 IndexedDB로 옮겨 localStorage 5MB 한도에서 벗어납니다. */
+  function tryUpgradeIdb(){
+    if(store.mode === 'idb' || store.db || !window.indexedDB) return;
+    idbOpen().then(function(db){
+      store.db = db;
+      var hasLite = !!(store.liteIds && Object.keys(store.liteIds).length);
+      return idbSet(IDB_KEY, { v:1, savedAt:new Date().toISOString(), lite:hasLite,
+        liteIds:(hasLite ? store.liteIds : null), data: state }).then(function(){
+        store.mode = 'idb'; store.err = null; store.savedAt = Date.now();
+        store.fails = 0; store.lite = hasLite;
+        try { localStorage.setItem(KEY, JSON.stringify(localMeta())); } catch(e){}
+        try { localStorage.removeItem(KEY_LITE); } catch(e){}
+        try { renderSyncBadge(); } catch(e){}
+      });
+    }).then(null, function(err){ store.err = err; });
   }
   /* 앱을 열 때: IndexedDB → (없으면) 예전 localStorage 순서로 본문을 불러오고, 예전 데이터는 자동 이전 */
   function initStore(done){
     var called = false;
     function finish(){ if(called) return; called = true; store.ready = true; clearTimeout(store.timer); try { done(); } catch(e){} }
-    store.timer = setTimeout(finish, 3500);   // IndexedDB가 멈춰도 앱은 열리게
+    store.timer = setTimeout(function(){ store.pending = false; finish(); }, 3500);   // IndexedDB가 멈춰도 앱은 열리게
     idbOpen().then(function(db){
       store.db = db;
       return idbGet(IDB_KEY).then(function(rec){
@@ -2272,6 +2446,7 @@
         var legacy = null;
         try { legacy = legacyRaw ? JSON.parse(legacyRaw) : null; } catch(e){ legacy = null; }
         var idbData = (rec && rec.data && Array.isArray(rec.data.puppies)) ? rec.data : null;
+        var idbLite = !!(rec && rec.lite);   // V3.6 — 사진 뺀 본문이 IndexedDB에 있으면 그 표시를 이어받아요
         var lsData = (legacy && Array.isArray(legacy.puppies)) ? legacy : null;
         var chosen = null, why = '';
         if(idbData && lsData){
@@ -2284,15 +2459,40 @@
         if(chosen && !store.ready){
           return idbSet(IDB_KEY, { v:1, savedAt:new Date().toISOString(), data: chosen }).then(function(){
             store.mode = 'idb';
+            store.savedAt = Date.now();
+            if(chosen === idbData && idbLite){
+              store.lite = true; store.fromLite = true; store.liteIds = (rec && rec.liteIds) || {};
+            } else { store.liteIds = {}; store.fromLite = false; }
             state = stateFromObject(chosen);
-            store.bytes = stateBytes(); store.savedAt = Date.now();
-            saveLocal();            // localStorage에는 작은 설정만 → 5MB 한도에서 벗어남
+            store.bytes = stateBytes();
+            try { localStorage.setItem(KEY, JSON.stringify(localMeta())); } catch(e){}
+            try { localStorage.removeItem(KEY_LITE); } catch(e){}
             store.migrated = why;
+          }, function(err){
+            /* V3.6 — 본문을 ‘옮기는 것’만 실패했을 뿐 IndexedDB 연결은 살아 있어요.
+               예전 방식(localStorage 통째)으로 강등하지 않고, 불러온 본문은 메모리에 그대로 두고 다시 쓸게요. */
+            store.err = err;
+            store.mode = 'idb';
+            if(!store.userSaved && (store.fromLite || !state.puppies.length)){
+              state = stateFromObject(chosen);
+              store.bytes = stateBytes();
+              try { renderAll(); } catch(e){}
+            }
+            if(chosen === idbData && !idbLite){ store.liteIds = {}; store.fromLite = false; }
+            queueStoreWrite();
           });
         }
         store.mode = 'idb';
+        if(chosen === idbData){
+          if(idbLite){
+            store.lite = true; store.fromLite = true;
+            store.liteIds = (rec && rec.liteIds) || {};
+          } else {
+            store.liteIds = {}; store.fromLite = false;
+          }
+        }
         /* IndexedDB가 늦게 응답했고 아직 아무것도 저장하지 않았으면 불러온 기록을 그대로 씁니다 */
-        if(chosen && !store.userSaved && !state.puppies.length){
+        if(chosen && !store.userSaved && (store.fromLite || !state.puppies.length)){
           state = stateFromObject(chosen);
           store.bytes = stateBytes();
           try { renderAll(); } catch(e){}
@@ -2301,8 +2501,18 @@
         }
         return null;
       });
-    }).then(function(){ finish(); }, function(err){
-      store.err = err; store.mode = 'ls'; finish();   // IndexedDB를 못 쓰는 환경 → 예전 방식 유지
+    }).then(function(){
+      store.pending = false;
+      finish();
+      if(store.mode === 'idb'){
+        if(store.userSaved) queueStoreWrite();
+        shrinkLegacyLocal();   // 예전 버전이 남긴 큰 본문이 아직 있으면 5MB를 비워요
+      }
+    }, function(err){
+      store.err = err; store.mode = 'ls'; store.pending = false; finish();   // IndexedDB를 못 쓰는 환경 → 예전 방식 유지
+      if(store.userSaved){ try { saveLocal(); } catch(e){} }
+      setTimeout(function(){ tryUpgradeIdb(); }, 8000);
+      setTimeout(function(){ tryUpgradeIdb(); }, 35000);
     });
   }
   /* 앱을 열 때: 본문은 IndexedDB에서 불러온 뒤에 로그인·렌더링을 시작합니다 */
@@ -2743,11 +2953,13 @@
       remoteIds[rp.id] = 1;
       snap[rp.id] = JSON.stringify(rp);
       var lp = get(rp.id);
-      if(lp && lp.updatedAt && rp.updatedAt && new Date(lp.updatedAt) > new Date(rp.updatedAt)){
+      var liteLocal = !!(lp && store.liteIds && store.liteIds[rp.id]);   // V3.6 — 사진 빠진 사본은 서버 기록을 이겨도 안 됩니다
+      if(lp && !liteLocal && lp.updatedAt && rp.updatedAt && new Date(lp.updatedAt) > new Date(rp.updatedAt)){
         merged.push(lp);
         pushAfter.push(lp);
       } else {
         merged.push(rp);
+        if(store.liteIds && store.liteIds[rp.id]) delete store.liteIds[rp.id];   // 서버 기록으로 사진이 돌아왔어요
       }
     });
     var keep = [], rescue = 0;
@@ -2783,6 +2995,8 @@
     sweepAdopted(true);          // 공유 목록을 끌어온 직후에도 2주 지난 분양완료 장 정리
     try { soldLogSync(); } catch(e){}   // 분양완료 기록을 캘린더 색인에도 한 번 모아 둬요
     pushAfter.forEach(function(p){ pushed[p.id] = JSON.stringify(p); upsertPuppy(p); });
+    /* V3.6 — 서버에서 사진을 받아 lite 표시가 풀린 아이도, 이 기기에서 고친 글이 있으면 다시 올려요 */
+    try { syncDirty(); } catch(e){}
     if(rescue) toast('보관함 기록 ' + rescue + '건을 공유 목록에 다시 올렸어요');
     if(ui.sheet === 'detail' && ui.detailId && !get(ui.detailId)) closeSheet();
     else if(ui.sheet === 'detail' && ui.detailId) refreshDetail();
@@ -2825,6 +3039,7 @@
       state.puppies.push(incoming);
     }
     pushed[incoming.id] = s;
+    if(store.liteIds && store.liteIds[incoming.id]) delete store.liteIds[incoming.id];   // V3.6 — 서버에서 사진이 왔어요
     delete localOnly[incoming.id];
     saveLocal();
     renderAll();
@@ -2860,6 +3075,12 @@
     });
     state.puppies.forEach(function(p){
       if(localOnly[p.id]) return;
+      /* V3.6 — 이 기기에 사진이 빠진 사본(lite)이면 서버 사진을 지우지 않도록 올리지 않아요.
+         사진이 다시 생기면(새로 올리거나 서버에서 받으면) 표시를 지우고 정상으로 올립니다. */
+      if(store.liteIds && store.liteIds[p.id]){
+        if(!hasAnyPhoto(p)) return;
+        delete store.liteIds[p.id];
+      }
       if(state.deletedIds && state.deletedIds[p.id]) return;   // 🪦 V3.2 — 지운 아이는 절대 다시 올리지 않아요
       if(isGhostCard(p)) return;                              // V3.4 — 유령 카드는 서버로 올리지 않아요
       var s = JSON.stringify(p);
@@ -2871,7 +3092,7 @@
 
   function uploadLocalOnly(){
     if(!isLive()){ toast('공유 연결이 아직 준비되지 않았어요'); return; }
-    var list = state.puppies.filter(function(p){ return !isGhostCard(p); });   // V3.4 — 유령 카드는 올리지 않아요
+    var list = state.puppies.filter(function(p){ return !isGhostCard(p) && !(store.liteIds && store.liteIds[p.id]); });   // V3.6 — 사진 빠진 사본은 올리지 않아요
     if(!list.length) return;
     var rows = list.map(function(p){ return { id:p.id, data:p, updated_at:new Date().toISOString() }; });
     sync.client.from('puppies').upsert(rows).then(function(res){
@@ -8506,8 +8727,9 @@
           ? '노트는 Supabase 공유 목록에 저장되고, 이 브라우저에도 사본을 두어 인터넷이 없어도 열립니다. 직원 폰에서 고친 내용은 바로 반영돼요.'
           : '노트와 사진은 이 브라우저의 <b>IndexedDB</b>(수백 MB)에 들어갑니다. 서버로 보내지 않아 인터넷이 없어도 열리고, 같은 휴대폰·PC의 <b>같은 브라우저</b>에서만 보여요. 시크릿 모드나 방문 기록 삭제를 하면 사라질 수 있으니 가끔 백업해 주세요.') + '</p>' +
         '<div class="meterbar"><i style="width:' + Math.max(2, pct) + '%"></i></div>' +
-        '<div class="meterlab"><span>사진 포함 약 ' + info.kb + 'KB</span><span>' + (store.mode === 'idb' ? '브라우저 IndexedDB · 서버 500MB' : '브라우저 저장소') + '</span></div>' +
+        '<div class="meterlab"><span>사진 포함 약 ' + info.kb + 'KB</span><span>' + (store.mode === 'idb' ? (store.lite ? 'IndexedDB · 사진 뺀 본문' : '브라우저 IndexedDB · 서버 500MB') : (store.lite ? '사진 뺀 글만 이 기기에' : '브라우저 저장소')) + '</span></div>' +
         '<p class="sp small" style="margin-top:6px">사진은 장당 40~70KB로 자동 압축되고, 이 기기(IndexedDB)에는 수백 MB까지 들어가요. 직원들과 같이 보는 서버(Supabase 무료)는 500MB예요.</p>' +
+        (store.lite ? '<p class="sp small" style="margin-top:6px;color:#8a6a52">이 기기 저장 공간이 부족해 사진은 서버에만 있고, 글·기록은 이 기기에도 남겨 두고 있어요. 사진은 공유 목록에서 다시 받아와요.</p>' : '') +
       '</section>' +
       '<section class="scard">' +
         '<h3 class="sh3">📦 백업 · 복원</h3>' +
@@ -8564,7 +8786,7 @@
         '<div class="settingrow"><div><b>전체 비우기</b><span>모든 노트를 지워요 · 되돌릴 수 없어요</span></div>' +
           '<button class="btn sm danger" data-act="wipeAll">비우기</button></div>' +
       '</section>' +
-      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.5 · 디데이펫 관리 노트</div>' +
+      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.6 · 디데이펫 관리 노트</div>' +
       '</div>';
   }
 
@@ -10066,7 +10288,7 @@
   }
   if(/[?&]debug=1/.test(location.search)){
     window.__puppy = { get state(){ return state; }, ui: ui, sync: sync, feed: applyRows, event: onRealtime, mode: setSync, pull: pullRemote,
-      store: store, storageInfo: storageInfo, idb: { open: idbOpen, get: idbGet, set: idbSet },
+      store: store, storageInfo: storageInfo, save: save, saveLocal: saveLocal, idb: { open: idbOpen, get: idbGet, set: idbSet },
       logActivity: logActivity, renderFeed: renderFeed, openFeed: openFeed, renderAll: renderAll,
       cal: cal, openCalendar: openCalendar, renderCalendar: renderCalendar,
       hotel: hotel, openHotel: openHotel, renderHotel: renderHotel, schedules: function(){ return state.schedules; },
