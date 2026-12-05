@@ -2576,7 +2576,7 @@
      화면에 갇혔어요. 5초가 지나면 스스로 포기하고 오프라인 화면으로 넘어갑니다.
      (서버가 늦게라도 답하면, 직원이 '이 기기 기록으로 계속 보기'를 누르지 않은 경우에만 그대로 열어 줘요.) */
   var AUTH_CHECK_TIMEOUT = 5000;    // 로그인 상태 확인(getSession)
-  var AUTH_LOGIN_TIMEOUT = 12000;   // 로그인 버튼(signInWithPassword)
+  var AUTH_LOGIN_TIMEOUT = 7000;    // 로그인 버튼(signInWithPassword) — 7초
   var AUTH_VERIFY_TIMEOUT = 6000;   // 계정 확인(getUser)
   function withTimeout(p, ms){
     return new Promise(function(resolve){
@@ -2586,7 +2586,7 @@
       try { p.then(fin, function(e){ fin({ __error:e }); }); } catch(e){ fin({ __error:e }); }
     });
   }
-  function showLock(mode, msg){
+  function showLock(mode, msg, opts){
     var w = $('#lock');
     if(!w){ return; }
     w.classList.add('on');
@@ -2596,9 +2596,13 @@
     if(form) form.hidden = (mode === 'checking');
     if(err){ err.hidden = true; err.textContent = ''; }
     if(alt) alt.hidden = mode !== 'offline';
-    if(foot) foot.textContent = mode === 'offline'
-      ? '로그인 서버에 연결하지 못했어요. 이 기기에 저장된 기록만 열 수 있어요.'
-      : '직원 계정은 대표님이 Supabase에서 만들어 드려요.';
+    if(foot){
+      /* V3.9 — 오류 상자에 같은 말이 이미 있으면 아래 안내줄은 접어 두어요(같은 문장 두 번 금지) */
+      foot.hidden = !!(opts && opts.hideFoot);
+      foot.textContent = mode === 'offline'
+        ? '로그인 서버에 연결하지 못했어요. 이 기기에 저장된 기록만 열 수 있어요.'
+        : '직원 계정은 대표님이 Supabase에서 만들어 드려요.';
+    }
     if(msg) lockError(msg);
     if(mode !== 'checking'){
       var idEl = $('#lockId');
@@ -2743,7 +2747,9 @@
       if(done) return;
       done = true;
       if(btn){ btn.disabled = false; btn.textContent = '로그인'; }
-      lockError('로그인 서버가 응답하지 않아요. 인터넷을 확인하고 다시 시도해 주세요.');
+      /* 서버가 응답하지 않으면 '로그인 중…'에 갇히지 않고 오프라인 화면으로 넘어가요.
+         적어 둔 아이디·비밀번호는 그대로 두어, 연결이 돌아오면 바로 다시 누를 수 있어요. */
+      showLock('offline', '로그인 서버에 연결하지 못했어요. 잠시 후 다시 시도하거나 이 기기의 저장 기록을 여세요.', { hideFoot:true });
       if(alt) alt.hidden = false;
     }, AUTH_LOGIN_TIMEOUT);
     sync.client.auth.signInWithPassword({ email: email, password: pw }).then(function(res){
