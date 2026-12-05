@@ -1324,7 +1324,7 @@
   <header>
     <div class="topline">
       <div class="brand"><img class="blogo" src="puppies-icon.png" alt="퍼피댕 로고" width="30" height="30">
-        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V3.9</span></span></div>
+        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V4.0</span></span></div>
       <div class="topact">
         <button class="wpill" data-act="openWorker" aria-label="작업자 선택">👤 <b id="workerName">—</b><span class="chev">▾</span></button>
         <button class="gbtn adminonly" data-act="openSettings" aria-label="설정">⚙️</button>
@@ -2496,7 +2496,9 @@
           });
         }
         store.mode = 'idb';
-        if(chosen === idbData){
+        /* V4.0 — 불러온 본문이 없을 때(둘 다 null)도 위 조건이 참이 되어 사진 빠진 표시(liteIds)를
+           지워 버리곤 했어요. 그러면 사진 없는 카드를 서버로 올려 서버 사진이 사라질 수 있습니다. */
+        if(chosen && chosen === idbData){
           if(idbLite){
             store.lite = true; store.fromLite = true;
             store.liteIds = (rec && rec.liteIds) || {};
@@ -2880,6 +2882,57 @@
   var remoteUpdatedAt = {};   // id -> 공유 목록에서 마지막으로 확인한 updated_at
   var ROW_CHUNK = 12;
 
+  /* ================= V4.0 — 사진(data) 다시 받지 않기 =================
+     앱을 다시 열 때마다 모든 행의 data(카드 한 장에 사진이 수십 장, 테이블 전체 7MB대)를
+     통째로 다시 받아 Supabase 전송량(Egress)이 무료 한도를 넘겼어요.
+     이제 “이 기기에 있는 그 판”인지 서버 행 시각(updated_at)으로 먼저 비교하고,
+     새로 생겼거나 실제로 바뀐 행만 data 를 받아요. 비교한 서버 시각은 기기에 저장해 두어
+     앱을 다시 열어도 같은 비교를 이어서 합니다. */
+  var REMOTE_AT_KEY = 'puppydang_row_at_v1';   // id -> 서버 updated_at (기기에 저장)
+  var ROW_AT_TOLERANCE = 2000;                 // 서버 시각을 아직 모를 때: 카드 수정 시각과 이만큼 안이면 같은 내용으로 봐요
+  var remoteAtLoaded = false, remoteAtTimer = null, remoteAtLast = '';
+
+  function isSpecialRow(id){
+    return id === META_ID || id === ACTIVITY_ID || id === SCHED_ID || id === GAMIFY_ID ||
+      id === CLEAN_ID || id === SOLDLOG_ID || id === DELETED_ID || id === PUSH_ID;
+  }
+  function loadRemoteAt(){
+    if(remoteAtLoaded) return;
+    remoteAtLoaded = true;
+    try {
+      var raw = localStorage.getItem(REMOTE_AT_KEY);
+      if(!raw) return;
+      var o = JSON.parse(raw);
+      var at = (o && o.at) || null;
+      if(!at || typeof at !== 'object') return;
+      Object.keys(at).forEach(function(id){ if(at[id] && !remoteUpdatedAt[id]) remoteUpdatedAt[id] = at[id]; });
+    } catch(e){}
+  }
+  function saveRemoteAt(){
+    if(remoteAtTimer) return;   // 짧은 시간에 여러 번 읽어도 한 번만 써요
+    remoteAtTimer = setTimeout(function(){
+      remoteAtTimer = null;
+      var raw;
+      try { raw = JSON.stringify({ v:1, at: remoteUpdatedAt }); } catch(e){ return; }
+      if(raw === remoteAtLast) return;
+      try { localStorage.setItem(REMOTE_AT_KEY, raw); remoteAtLast = raw; } catch(e){}
+    }, 400);
+  }
+  /* 이 행의 data(사진 본문)를 서버에서 다시 받아야 하나요? */
+  function rowNeedsBody(id, serverAt){
+    var known = (remoteUpdatedAt[id] === serverAt);       // 이 기기가 이미 아는 서버 시각 그대로
+    if(isSpecialRow(id)) return !known;                   // 공유 설정·활동·일정 행은 바뀌었을 때만
+    if(state.deletedIds && state.deletedIds[id]) return true;   // 지운 아이(무덤표)는 확인이 필요해요
+    if(store.liteIds && store.liteIds[id]) return true;         // 사진이 빠진 사본이면 사진을 받아야 해요
+    var lp = get(id);
+    if(!lp) return true;                                        // 이 기기에 없는 카드(새 카드)
+    if(known) return false;                                     // 이 기기에 있는 그 판 그대로
+    var tl = new Date(lp.updatedAt || 0).getTime();             // 서버 시각을 모를 때(앱을 새로 열었을 때)
+    var ts = new Date(serverAt || 0).getTime();
+    if(!tl || !ts) return true;
+    return Math.abs(tl - ts) > ROW_AT_TOLERANCE;                // 카드 수정 시각과 서버 행 시각이 사실상 같으면 그대로
+  }
+
   function fetchRowsChunked(ids){
     var out = [], i = 0;
     function step(){
@@ -2895,20 +2948,30 @@
     return Promise.resolve().then(step);
   }
 
-  function pullRemote(initial){
+  function pullRemote(initial, opts){
     if(!sync.client) return;
     if(sync.busy) return;
+    var fullPull = !!(opts && opts.full);   // V4.0 — 설정의 ‘지금 새로고침’은 사진까지 전부 다시 받아요
     sync.busy = true;
+    loadRemoteAt();
     sync.client.from('puppies').select('id,updated_at').limit(1000).then(function(res){
       if(res && res.error) throw res.error;
       var light = (res && res.data) || [];
-      var ids = [], lightAt = {}, current = {};
+      var ids = [], lightAt = {}, current = {}, reused = 0;
       light.forEach(function(r){
         if(!r || !r.id) return;
         current[r.id] = 1;
         lightAt[r.id] = r.updated_at;
-        if(remoteUpdatedAt[r.id] !== r.updated_at) ids.push(r.id);   // 새로 생겼거나 바뀐 행만
+        if(!fullPull && !rowNeedsBody(r.id, r.updated_at)){   // V4.0 — 이 기기에 있는 그 판이면 data 는 받지 않아요
+          var same = get(r.id);
+          /* 받지 않은 행도 ‘공유 목록에 있는 그대로’라고 표시해 두어야,
+             다음에 글을 고칠 때 사진까지 통째로 다시 올리는 일이 없어요 */
+          if(same) pushed[r.id] = JSON.stringify(same);
+          reused++; return;
+        }
+        ids.push(r.id);   // 새로 생겼거나 실제로 바뀐 행만
       });
+      sync.pullStats = { rows: light.length, fetched: ids.length, reused: reused };   // 확인용(디버그)
       return fetchRowsChunked(ids).then(function(full){
         var byId = {};
         full.forEach(function(r){ if(r && r.id) byId[r.id] = r; });
@@ -2928,6 +2991,7 @@
         full.forEach(function(r){ remoteUpdatedAt[r.id] = r.updated_at; });
         Object.keys(lightAt).forEach(function(id){ remoteUpdatedAt[id] = lightAt[id]; });
         Object.keys(remoteUpdatedAt).forEach(function(id){ if(!current[id]) delete remoteUpdatedAt[id]; });
+        saveRemoteAt();   // V4.0 — 다음에 앱을 열어도 같은 비교를 이어서 해요
         sync.lastAt = new Date();
         setSync('live');
         if(initial) subscribeRealtime();
@@ -3087,6 +3151,7 @@
       if(!oldId || oldId === META_ID || oldId === ACTIVITY_ID || oldId === SCHED_ID || oldId === GAMIFY_ID ||
         oldId === CLEAN_ID || oldId === SOLDLOG_ID || oldId === PUSH_ID || oldId === DELETED_ID) return;
       var gone = get(oldId);
+      delete remoteUpdatedAt[oldId]; saveRemoteAt();
       markDeleted(oldId);              // 🪦 V3.2 — 다른 폰에서 지운 아이가 이 폰에서 되살아나지 않게 무덤표를 남겨요
       saveLocal(); pushDeleted(); renderAll();
       if(ui.sheet === 'detail' && ui.detailId === oldId) closeSheet();
@@ -3095,6 +3160,7 @@
     }
     var row = payload.new;
     if(!row || !row.id) return;
+    if(row.updated_at){ remoteUpdatedAt[row.id] = row.updated_at; saveRemoteAt(); }   // V4.0 — 이 판을 이미 받았으니 다시 받지 않아요
     if(row.id === META_ID){ applyStaff(row.data); return; }
     if(row.id === ACTIVITY_ID){ applyActivity(row.data, true); return; }
     if(row.id === SCHED_ID){ applySchedules(row.data, true); return; }
@@ -3127,9 +3193,12 @@
 
   function upsertPuppy(p){
     if(!sync.client) return;
-    sync.client.from('puppies').upsert({ id: p.id, data: p, updated_at: new Date().toISOString() }).then(function(res){
-      if(res && res.error){ delete pushed[p.id]; handleSyncError(res.error); }
-    }, function(err){ delete pushed[p.id]; handleSyncError(err); });
+    var at = new Date().toISOString();
+    remoteUpdatedAt[p.id] = at;   // V4.0 — 내가 올린 서버 시각을 알아 두면 다음에 같은 행의 사진을 다시 받지 않아요
+    sync.client.from('puppies').upsert({ id: p.id, data: p, updated_at: at }).then(function(res){
+      if(res && res.error){ delete pushed[p.id]; delete remoteUpdatedAt[p.id]; handleSyncError(res.error); }
+      else saveRemoteAt();
+    }, function(err){ delete pushed[p.id]; delete remoteUpdatedAt[p.id]; handleSyncError(err); });
   }
   function deleteRow(id){
     if(!sync.client) return;
@@ -3371,9 +3440,10 @@
   }
   function pushActivity(){
     if(!isLive()) return;   // 연결되면 setSync('live') 에서 다시 올려요
-    sync.client.from('puppies').upsert({ id: ACTIVITY_ID, data: { items: state.activity }, updated_at: new Date().toISOString() }).then(function(res){
+    var at = new Date().toISOString();
+    sync.client.from('puppies').upsert({ id: ACTIVITY_ID, data: { items: state.activity }, updated_at: at }).then(function(res){
       if(res && res.error) handleSyncError(res.error);
-      else activityDirty = false;
+      else { activityDirty = false; remoteUpdatedAt[ACTIVITY_ID] = at; saveRemoteAt(); }   // V4.0 — 방금 올린 판은 다시 받지 않아요
     }, function(err){ handleSyncError(err); });
   }
   function applyActivity(data, fromRemote){
@@ -4690,7 +4760,7 @@
         '</section>';
     }
     html += '<section class="scard"><h3 class="sh3">🔄 이렇게 동작해요</h3>' +
-      '<p class="sp">· 등록·수정·목욕·접종·삭제가 공유 목록에 바로 저장돼요.<br>· 다른 직원 폰의 변경은 <b>실시간</b>으로 이 화면에 나타나요.<br>· 인터넷이 끊겨도 이 기기에서는 계속 볼 수 있어요.</p></section>' +
+      '<p class="sp">· 등록·수정·목욕·접종·삭제가 공유 목록에 바로 저장돼요.<br>· 다른 직원 폰의 변경은 <b>실시간</b>으로 이 화면에 나타나요.<br>· 인터넷이 끊겨도 이 기기에서는 계속 볼 수 있어요.<br>· 한 번 받은 사진은 다시 받지 않아 <b>데이터를 아끼는</b> 방식으로 맞춰요.</p></section>' +
       '<p class="sfoot">데이터 · Supabase public.puppies</p></div>';
     return html;
   }
@@ -6372,9 +6442,10 @@
   function pushCleaning(){
     if(!isLive()) return;                 // 연결되면 setSync('live') 에서 다시 올려요
     var cs = cleanState();
-    sync.client.from('puppies').upsert({ id: CLEAN_ID, data: { items: cs.items, del: cs.del }, updated_at: new Date().toISOString() }).then(function(res){
+    var at = new Date().toISOString();
+    sync.client.from('puppies').upsert({ id: CLEAN_ID, data: { items: cs.items, del: cs.del }, updated_at: at }).then(function(res){
       if(res && res.error) handleSyncError(res.error);
-      else cleanDirty = false;
+      else { cleanDirty = false; remoteUpdatedAt[CLEAN_ID] = at; saveRemoteAt(); }   // V4.0 — 청소 사진이 큰 행이라 다시 받지 않아요
     }, function(err){ handleSyncError(err); });
   }
   function applyCleaning(data, fromRemote){
@@ -6502,7 +6573,7 @@
       clean.photo = dataURL;
       renderClean();
       toast('사진을 넣었어요 (약 ' + Math.round(dataURL.length / 1024) + 'KB) · 올리기를 눌러주세요');
-    }, { max:640, quality:0.68, maxLen:90000 });   // DB 용량 절약 — 640px JPEG 0.68 이하로 압축
+    }, { max:PHOTO_MAX, quality:PHOTO_Q, maxLen:PHOTO_MAXLEN });   // V4.0 — DB 용량·전송량 절약(640px JPEG 0.68 · 장당 70KB 이하)
   }
   function cleanAdd(){
     var inp = $('#cleanMemo');
@@ -7214,7 +7285,7 @@
           addedBy: String(state.worker || '').slice(0, 12), label: '' }].concat(p.healthPhotos || []).slice(0, HEALTH_PHOTO_MAX);
         added++; done++;
         finish();
-      }, { max:640, quality:0.68, maxLen:90000 });   // V2.7 — 20장까지 담아도 가볍게 (장당 90KB 이하)
+      }, { max:PHOTO_MAX, quality:PHOTO_Q, maxLen:PHOTO_MAXLEN });   // V2.7 — 20장까지 담아도 가볍게 (V4.0 — 장당 70KB 이하)
     });
   }
   /* ===== V2.2 — 사진 여러 장 넘겨 보기 ===== */
@@ -8698,10 +8769,14 @@
   }
 
   /* ================= 사진 ================= */
+  /* V4.0 — 사진은 한 장당 크기를 확실하게 묶어 둡니다(데이터 전송량 절감).
+     카드(390px)·상세 확대 화면에서 충분히 선명한 640px / JPEG 0.68은 그대로 두고,
+     장당 상한만 70KB로 낮춰 상태·목욕 사진을 많이 붙여도 카드가 가볍게 오가요. */
+  var PHOTO_MAX = 640, PHOTO_Q = 0.68, PHOTO_MAXLEN = 70000;
   function compressImage(file, cb, opt){
-    var MAX = (opt && opt.max) || 640;              // 모바일 카드·상세에서 충분히 선명하고 장당 40~70KB 정도로 가볍게
-    var Q0 = (opt && opt.quality) || 0.72;
-    var MAXLEN = (opt && opt.maxLen) || 120000;
+    var MAX = (opt && opt.max) || PHOTO_MAX;              // 모바일 카드·상세에서 충분히 선명하고 장당 40~70KB 정도로 가볍게
+    var Q0 = (opt && opt.quality) || PHOTO_Q;
+    var MAXLEN = (opt && opt.maxLen) || PHOTO_MAXLEN;
     var reader = new FileReader();
     reader.onerror = function(){ toast('사진을 읽지 못했어요. 다른 사진으로 시도해 주세요.'); };
     reader.onload = function(e){
@@ -8723,7 +8798,7 @@
           var data = cv.toDataURL('image/jpeg', q);
           var guard = 0;
           while(data.length > MAXLEN && guard < 8){
-            q = Math.max(0.4, q - 0.06);
+            q = Math.max(0.42, q - 0.06);
             data = cv.toDataURL('image/jpeg', q);
             guard++;
           }
@@ -8871,7 +8946,7 @@
         '<div class="settingrow"><div><b>전체 비우기</b><span>모든 노트를 지워요 · 되돌릴 수 없어요</span></div>' +
           '<button class="btn sm danger" data-act="wipeAll">비우기</button></div>' +
       '</section>' +
-      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V3.9 · 디데이펫 관리 노트</div>' +
+      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V4.0 · 디데이펫 관리 노트</div>' +
       '</div>';
   }
 
@@ -9746,8 +9821,8 @@
         if(!sync.client){ initSync(); toast('다시 연결을 시도했어요'); break; }
         if(sync.channel){ try { sync.client.removeChannel(sync.channel); } catch(e){} sync.channel = null; }
         setSync('connecting');
-        pullRemote(true);
-        toast('공유 목록을 다시 확인하고 있어요');
+        pullRemote(true, { full:true });   // V4.0 — 손으로 누른 ‘새로고침’은 사진까지 전부 다시 받아요
+        toast('사진까지 전부 다시 받고 있어요');
         break;
       case 'uploadLocal':
         uploadLocalOnly();
@@ -10374,6 +10449,7 @@
   if(/[?&]debug=1/.test(location.search)){
     window.__puppy = { get state(){ return state; }, ui: ui, sync: sync, feed: applyRows, event: onRealtime, mode: setSync, pull: pullRemote,
       store: store, storageInfo: storageInfo, save: save, saveLocal: saveLocal, idb: { open: idbOpen, get: idbGet, set: idbSet },
+      compress: compressImage, photoOpt: { max:PHOTO_MAX, quality:PHOTO_Q, maxLen:PHOTO_MAXLEN }, remoteAt: function(){ return remoteUpdatedAt; },
       logActivity: logActivity, renderFeed: renderFeed, openFeed: openFeed, renderAll: renderAll,
       cal: cal, openCalendar: openCalendar, renderCalendar: renderCalendar,
       hotel: hotel, openHotel: openHotel, renderHotel: renderHotel, schedules: function(){ return state.schedules; },
