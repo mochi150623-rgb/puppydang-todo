@@ -687,6 +687,11 @@
   .gcrown{font-size:10.5px;font-weight:900;color:#7A4E17;background:#FCEBC8;border:1px solid #EFD8A8;border-radius:7px;padding:1px 6px;letter-spacing:-.01em;white-space:nowrap}
   .gpt .gprizeico{font-size:11px;font-weight:800;color:var(--muted-2);letter-spacing:-.01em}
   .gcnt{margin-top:4px;font-size:11.5px;font-weight:800;color:var(--muted);letter-spacing:-.01em}
+  /* V4.1 — 수치 줄(🛁 💊 📸 📝 🏡): 항목은 한 덩어리로 유지하고, 좁은 화면에서는 항목 단위로 줄바꿈돼요 */
+  .gcline{display:flex;flex-wrap:wrap;align-items:center;column-gap:4px;row-gap:1px}
+  .gcline .gci{white-space:nowrap}
+  .gcline .gcd{color:#CBB99F;font-weight:700}
+  .gcline .gad{color:#8C5C2E}
   .gbadges{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
   .gbadges i{font-style:normal;font-size:10.5px;font-weight:800;color:#4F7A4A;background:#F0F6E8;border:1px solid #DDE9CC;border-radius:7px;padding:1px 5px;letter-spacing:-.01em}
   .gbadges .gnone{font-size:10.5px;font-weight:700;color:var(--muted-2)}
@@ -1324,7 +1329,7 @@
   <header>
     <div class="topline">
       <div class="brand"><img class="blogo" src="puppies-icon.png" alt="퍼피댕 로고" width="30" height="30">
-        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V4.0</span></span></div>
+        <span class="brandtext"><span class="brandname">퍼피댕 · 디데이펫</span><span class="brandver">퍼피댕 V4.1</span></span></div>
       <div class="topact">
         <button class="wpill" data-act="openWorker" aria-label="작업자 선택">👤 <b id="workerName">—</b><span class="chev">▾</span></button>
         <button class="gbtn adminonly" data-act="openSettings" aria-label="설정">⚙️</button>
@@ -4305,6 +4310,44 @@
     });
     return out;
   }
+  /* V4.1 — 🏡 분양 횟수: 🏡 분양완료 캘린더와 같은 색인(__soldlog__ · state.soldLog)에서
+     그 기간에 그 직원이 담당한 분양완료 기록을 세요. (이번 주 = 월요일~오늘, 이번 달 = 이번 달, 전체 = 전체)
+     · 여러 폰 기록이 합쳐지고 보관함이 2주 뒤 정리돼도 남아 있어요
+     · 기간은 점수와 같은 경계(gWeekStart · gameMonthKey)를 써요
+     · 그 기간 색인 기록이 하나도 없으면 -1 → 부르는 쪽에서 __gamify__ counts.adopt 로 채워요 */
+  function gAdoptLogCount(name, mode, ym){
+    if(mode === 'arch' && !ym) return -1;
+    var log = state.soldLog || [];
+    var from = '', to = '';
+    if(mode === 'week'){ from = gWeekStart(); to = gToday(); }
+    else if(mode === 'month'){ var mk = gameMonthKey(); from = mk + '-01'; to = mk + '-31'; }
+    else if(mode === 'arch'){ from = ym + '-01'; to = ym + '-31'; }
+    var hit = 0, n = 0;
+    for(var i = 0; i < log.length; i++){
+      var e = log[i];
+      if(!e || !e.adoptedAt) continue;
+      var dt = new Date(e.adoptedAt);
+      if(isNaN(dt.getTime())) continue;
+      var d = ymd(dt);
+      if(from && d < from) continue;
+      if(to && d > to) continue;
+      hit++;
+      if(name && String(e.adoptedBy || '') === String(name)) n++;
+    }
+    return hit ? n : -1;
+  }
+  function gameCountLineHTML(c, adoptN){
+    var items = [
+      ['🛁', (c && c.bath) || 0, ''],
+      ['💊', (c && c.med) || 0, ''],
+      ['📸', (c && c.photo) || 0, ''],
+      ['📝', (c && c.note) || 0, ''],
+      ['🏡', adoptN || 0, ' gad']
+    ];
+    return items.map(function(x){
+      return '<span class="gci' + x[2] + '">' + x[0] + ' ' + x[1] + '</span>';
+    }).join('<span class="gcd" aria-hidden="true">·</span>');
+  }
   function gPeriodDays(u, mode){
     var days = (u && u.days) ? u.days : [];
     if(mode === 'total') return days.slice();
@@ -4485,6 +4528,8 @@
     var per = game.period === 'total' ? 'total' : (game.period === 'week' ? 'week' : 'month');
     var lv = gLevelOf(u, per);
     var counts = gPeriodCounts(u, per);
+    var adoptN = gAdoptLogCount(r.name, per);
+    if(adoptN < 0) adoptN = counts.adopt || 0;
     var badges = gBadges(u, per);
     var medal = r.pts > 0 ? (rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : '') : '';
     var isTop = r.pts > 0 && rank === 1;
@@ -4503,7 +4548,7 @@
       '<div class="gmain">' +
         '<div class="gline1"><b>' + esc(r.name) + '</b>' + (isMe ? '<span class="gme">나</span>' : '') +
           '<span class="glv">Lv.' + lv.lv + ' ' + lv.name + '</span>' + crown + '</div>' +
-        '<div class="gcnt">🛁 ' + (counts.bath || 0) + ' · 💊 ' + (counts.med || 0) + ' · 📸 ' + (counts.photo || 0) + ' · 📝 ' + (counts.note || 0) + '</div>' +
+        '<div class="gcnt gcline">' + gameCountLineHTML(counts, adoptN) + '</div>' +
         '<div class="gbadges">' + badgeHTML + '</div>' +
       '</div>' +
       '<div class="gpt"><b>' + r.pts + '</b><span>점' + (isTop && per === 'month' ? ' ☕️' : '') + '</span></div>' +
@@ -4525,6 +4570,8 @@
       var win = ranks[0];
       var lv = gLevel(win.pts);
       var c = win.counts || {};
+      var adoptN = gAdoptLogCount(win.name, 'arch', ym);
+      if(adoptN < 0) adoptN = c.adopt || 0;
       var medal = ['🥈', '🥉'];
       var rest = ranks.slice(1, 3).map(function(r, i){
         return '<div class="ghrow"><span class="ghno">' + medal[i] + '</span><b>' + esc(r.name) + '</b>' +
@@ -4537,7 +4584,7 @@
           '<div class="ghtx">' +
             '<div class="ghname">' + esc(win.name) + '<em>🥇 1등</em></div>' +
             '<div class="ghlv">Lv.' + lv.lv + ' ' + lv.name + '</div>' +
-            '<div class="ghcnt">🛁 ' + (c.bath || 0) + ' · 💊 ' + (c.med || 0) + ' · 📸 ' + (c.photo || 0) + ' · 📝 ' + (c.note || 0) + '</div>' +
+            '<div class="ghcnt gcline">' + gameCountLineHTML(c, adoptN) + '</div>' +
           '</div>' +
           '<div class="ghpt"><b>' + win.pts + '</b><span>점</span></div>' +
         '</div>' +
@@ -8946,7 +8993,7 @@
         '<div class="settingrow"><div><b>전체 비우기</b><span>모든 노트를 지워요 · 되돌릴 수 없어요</span></div>' +
           '<button class="btn sm danger" data-act="wipeAll">비우기</button></div>' +
       '</section>' +
-      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V4.0 · 디데이펫 관리 노트</div>' +
+      '<div class="sfoot"><img src="puppies-logo.png" alt="퍼피댕" style="width:132px;display:block;margin:0 auto 7px;border-radius:7px">퍼피댕 V4.1 · 디데이펫 관리 노트</div>' +
       '</div>';
   }
 
@@ -10458,7 +10505,7 @@
       gamify: function(){ return state.gamify; }, applyGamify: applyGamify, gamifySeed: gamifySeed,
       gamifyPayload: gamifyPayload, gPoints: gPoints, gStreak: gStreak, gLevel: gLevel, confettiBurst: confettiBurst,
       gamifyAward: gamifyAward,
-      gPeriodCounts: gPeriodCounts, gPeriodDays: gPeriodDays, gBadges: gBadges, gLevelOf: gLevelOf,
+      gPeriodCounts: gPeriodCounts, gPeriodDays: gPeriodDays, gBadges: gBadges, gLevelOf: gLevelOf, gAdoptLogCount: gAdoptLogCount,
       gameArchiveOf: gameArchiveOf, gameArchiveEnsure: gameArchiveEnsure, gameArchiveMake: gameArchiveMake,
       summary: summary, openSummary: openSummary, summaryHTML: summaryHTML, summaryText: summaryText,
       summaryData: summaryData, sumCopy: sumCopy, copyToClipboard: copyToClipboard,
